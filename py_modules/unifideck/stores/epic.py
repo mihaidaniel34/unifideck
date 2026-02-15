@@ -26,6 +26,12 @@ _legendary_installed_cache = {
 
 _legendary_info_cache = {}  # Per-game info cache
 
+UNIFIDECK_SETTINGS_PATH = os.path.expanduser("~/.local/share/unifideck/settings.json")
+LEGENDARY_CONFIG_DIR = os.path.expanduser("~/.config/legendary")
+LEGENDARY_USER_JSON = os.path.join(LEGENDARY_CONFIG_DIR, "user.json")
+EPIC_ACCOUNTS_DIR = os.path.expanduser("~/.config/unifideck/epic_accounts")
+EPIC_SLOT_IDS = (1, 2)
+
 
 class EpicConnector(Store):
     """Handles Epic Games Store via legendary CLI"""
@@ -33,12 +39,242 @@ class EpicConnector(Store):
     def __init__(self, plugin_dir: Optional[str] = None, plugin_instance=None):
         self.plugin_dir = plugin_dir
         self.plugin_instance = plugin_instance  # Reference to parent Plugin for auto-sync
+        self.epic_accounts_dir = EPIC_ACCOUNTS_DIR
+        self.active_slot = 1
+        self.pending_auth_slot: Optional[int] = None
         self.legendary_bin = self._find_legendary()
+        self._initialize_account_slots()
         logger.info(f"Legendary binary: {self.legendary_bin}")
     
     @property
     def store_name(self) -> str:
         return 'epic'
+
+    def _invalidate_caches(self):
+        """Invalidate legendary caches after account changes."""
+        global _legendary_installed_cache, _legendary_info_cache
+        _legendary_installed_cache['data'] = None
+        _legendary_installed_cache['timestamp'] = 0
+        _legendary_info_cache = {}
+
+    def _is_valid_slot(self, slot: int) -> bool:
+        return slot in EPIC_SLOT_IDS
+
+    def _normalize_slot(self, slot: Optional[int]) -> int:
+        if slot is None:
+            return self.active_slot
+
+        try:
+            slot_num = int(slot)
+        except (TypeError, ValueError):
+            return 1
+
+        return slot_num if self._is_valid_slot(slot_num) else 1
+
+    def _slot_user_json_path(self, slot: int) -> str:
+        return os.path.join(self.epic_accounts_dir, f"slot{slot}_user.json")
+
+    def _read_json_file(self, path: str) -> Optional[Dict[str, Any]]:
+        try:
+            if not os.path.exists(path):
+                return None
+
+            with open(path, 'r') as f:
+                data = json.load(f)
+                return data if isinstance(data, dict) else None
+        except Exception as e:
+            logger.warning(f"[EPIC] Failed to read JSON file {path}: {e}")
+            return None
+
+    def _is_valid_auth_data(self, data: Optional[Dict[str, Any]]) -> bool:
+        return bool(data and isinstance(data, dict) and data.get('access_token'))
+
+    def _load_settings(self) -> Dict[str, Any]:
+        settings = self._read_json_file(UNIFIDECK_SETTINGS_PATH)
+        return settings if settings is not None else {}
+
+    def _save_settings(self, settings: Dict[str, Any]):
+        try:
+            settings_dir = os.path.dirname(UNIFIDECK_SETTINGS_PATH)
+            os.makedirs(settings_dir, exist_ok=True)
+            with open(UNIFIDECK_SETTINGS_PATH, 'w') as f:
+                json.dump(settings, f, indent=2)
+        except Exception as e:
+            logger.warning(f"[EPIC] Failed to save settings: {e}")
+
+    def _get_saved_active_slot(self) -> int:
+        settings = self._load_settings()
+        slot = settings.get('epic_active_slot', 1)
+        try:
+            slot_num = int(slot)
+        except (TypeError, ValueError):
+            return 1
+        return slot_num if self._is_valid_slot(slot_num) else 1
+
+    def _save_active_slot(self, slot: int):
+        settings = self._load_settings()
+        settings['epic_active_slot'] = slot
+        self._save_settings(settings)
+
+    def _extract_display_name(self, data: Optional[Dict[str, Any]]) -> Optional[str]:
+        if not data:
+            return None
+
+        direct_keys = [
+            'displayName',
+            'display_name',
+            'account_name',
+            'name',
+        ]
+        for key in direct_keys:
+            value = data.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+
+        account_data = data.get('account')
+        if isinstance(account_data, dict):
+            for key in direct_keys:
+                value = account_data.get(key)
+                if isinstance(value, str) and value.strip():
+                    return value.strip()
+
+        return None
+
+    def _copy_auth_file(self, source: str, destination: str) -> bool:
+        try:
+            os.makedirs(os.path.dirname(destination), exist_ok=True)
+            shutil.copy2(source, destination)
+            return True
+        except Exception as e:
+            logger.warning(f"[EPIC] Failed to copy auth file {source} -> {destination}: {e}")
+            return False
+
+    def _slot_has_auth(self, slot: int) -> bool:
+        data = self._read_json_file(self._slot_user_json_path(slot))
+        return self._is_valid_auth_data(data)
+
+    def _migrate_legacy_auth_if_needed(self):
+        """Migrate legacy single-account legendary auth to slot 1."""
+        has_any_slot_auth = any(self._slot_has_auth(slot) for slot in EPIC_SLOT_IDS)
+        if has_any_slot_auth:
+            return
+
+        legacy_data = self._read_json_file(LEGENDARY_USER_JSON)
+        if not self._is_valid_auth_data(legacy_data):
+            return
+
+        slot1_path = self._slot_user_json_path(1)
+        if self._copy_auth_file(LEGENDARY_USER_JSON, slot1_path):
+            logger.info("[EPIC] Migrated legacy legendary auth to Epic account slot 1")
+
+    def _apply_slot_to_legendary_config(self, slot: int, clear_when_missing: bool = False):
+        """Copy slot auth into legendary's active user.json file."""
+        slot_path = self._slot_user_json_path(slot)
+        slot_data = self._read_json_file(slot_path)
+
+        os.makedirs(LEGENDARY_CONFIG_DIR, exist_ok=True)
+
+        if self._is_valid_auth_data(slot_data):
+            self._copy_auth_file(slot_path, LEGENDARY_USER_JSON)
+            return
+
+        if clear_when_missing and os.path.exists(LEGENDARY_USER_JSON):
+            try:
+                os.remove(LEGENDARY_USER_JSON)
+                logger.info(f"[EPIC] Cleared active legendary auth (slot {slot} has no stored login)")
+            except Exception as e:
+                logger.warning(f"[EPIC] Failed to clear active legendary auth: {e}")
+
+    def _ensure_active_slot_applied(self):
+        self._apply_slot_to_legendary_config(self.active_slot, clear_when_missing=True)
+
+    def _persist_active_auth_to_slot(self, slot: int) -> bool:
+        """Persist current legendary user.json into the selected slot."""
+        active_data = self._read_json_file(LEGENDARY_USER_JSON)
+        if not self._is_valid_auth_data(active_data):
+            logger.warning("[EPIC] Cannot persist auth: active legendary user.json is missing/invalid")
+            return False
+
+        slot_path = self._slot_user_json_path(slot)
+        return self._copy_auth_file(LEGENDARY_USER_JSON, slot_path)
+
+    def _initialize_account_slots(self):
+        os.makedirs(self.epic_accounts_dir, exist_ok=True)
+        self._migrate_legacy_auth_if_needed()
+        self.active_slot = self._get_saved_active_slot()
+        self._apply_slot_to_legendary_config(self.active_slot, clear_when_missing=True)
+
+    def get_account_slots_status(self) -> Dict[str, Any]:
+        slots: List[Dict[str, Any]] = []
+        for slot in EPIC_SLOT_IDS:
+            slot_data = self._read_json_file(self._slot_user_json_path(slot))
+            connected = self._is_valid_auth_data(slot_data)
+            slots.append({
+                'slot': slot,
+                'status': 'connected' if connected else 'not_connected',
+                'connected': connected,
+                'display_name': self._extract_display_name(slot_data),
+            })
+
+        return {
+            'success': True,
+            'active_slot': self.active_slot,
+            'slots': slots,
+        }
+
+    async def set_active_account(self, slot: int) -> Dict[str, Any]:
+        try:
+            slot_num = int(slot)
+        except (TypeError, ValueError):
+            return {'success': False, 'error': f'Invalid Epic account slot: {slot}'}
+
+        if not self._is_valid_slot(slot_num):
+            return {'success': False, 'error': f'Invalid Epic account slot: {slot}'}
+
+        self.active_slot = slot_num
+        self._save_active_slot(slot_num)
+        self._apply_slot_to_legendary_config(slot_num, clear_when_missing=True)
+        self._invalidate_caches()
+
+        status = self.get_account_slots_status()
+        status['message'] = f'Active Epic account switched to slot {slot_num}'
+        return status
+
+    def clear_all_account_tokens(self) -> Dict[str, Any]:
+        """Delete all Epic slot auth files and active legendary user auth."""
+        deleted_slots: List[int] = []
+        errors: List[str] = []
+        slot_map_path = os.path.expanduser("~/.local/share/unifideck/epic_game_slots.json")
+
+        for slot in EPIC_SLOT_IDS:
+            slot_path = self._slot_user_json_path(slot)
+            if os.path.exists(slot_path):
+                try:
+                    os.remove(slot_path)
+                    deleted_slots.append(slot)
+                except Exception as e:
+                    errors.append(f"slot{slot}: {e}")
+
+        if os.path.exists(LEGENDARY_USER_JSON):
+            try:
+                os.remove(LEGENDARY_USER_JSON)
+            except Exception as e:
+                errors.append(f"active: {e}")
+
+        if os.path.exists(slot_map_path):
+            try:
+                os.remove(slot_map_path)
+            except Exception as e:
+                errors.append(f"slot_map: {e}")
+
+        self.pending_auth_slot = None
+        self._invalidate_caches()
+
+        return {
+            'success': len(errors) == 0,
+            'deleted_slots': deleted_slots,
+            'errors': errors,
+        }
 
     def _find_legendary(self) -> Optional[str]:
         """Find legendary executable - checks bundled binary first, then system"""
@@ -74,43 +310,37 @@ class EpicConnector(Store):
             return False
 
         try:
-            # Check for user.json which contains Epic auth tokens
-            legendary_config = os.path.expanduser("~/.config/legendary/user.json")
+            self._ensure_active_slot_applied()
 
-            if not os.path.exists(legendary_config):
-                logger.info("[EPIC] No user.json found - not authenticated")
+            slot_data = self._read_json_file(self._slot_user_json_path(self.active_slot))
+            if not self._is_valid_auth_data(slot_data):
+                logger.info(f"[EPIC] Slot {self.active_slot} has no valid auth token")
                 return False
 
-            # Verify the file has valid content with access token
-            try:
-                with open(legendary_config, 'r') as f:
-                    data = json.load(f)
-                    if not data:
-                        logger.info("[EPIC] user.json empty - not authenticated")
-                        return False
-
-                    # Check for access_token to ensure it's a valid auth file
-                    if 'access_token' not in data:
-                        logger.info("[EPIC] user.json missing access_token - not authenticated")
-                        return False
-
-                    logger.info("[EPIC] Status: Connected (authenticated)")
-                    return True
-
-            except (json.JSONDecodeError, Exception) as e:
-                logger.warning(f"[EPIC] Invalid user.json: {e}")
+            active_data = self._read_json_file(LEGENDARY_USER_JSON)
+            if not self._is_valid_auth_data(active_data):
+                logger.info("[EPIC] Active legendary user.json missing/invalid after slot apply")
                 return False
+
+            logger.info(f"[EPIC] Status: Connected (slot {self.active_slot})")
+            return True
 
         except Exception as e:
             logger.error(f"[EPIC] Exception checking status: {e}", exc_info=True)
             return False
 
-    async def start_auth(self) -> Dict[str, Any]:
+    async def start_auth(self, slot: Optional[int] = None) -> Dict[str, Any]:
         """Start Epic OAuth flow with automatic code detection via CDP"""
         if not self.legendary_bin:
             return {'success': False, 'error': 'legendary not found'}
 
         try:
+            target_slot = self._normalize_slot(slot)
+            if target_slot != self.active_slot:
+                await self.set_active_account(target_slot)
+
+            self.pending_auth_slot = target_slot
+
             # Import here to avoid circular dependency
             from ..auth.browser import CDPOAuthMonitor
             
@@ -147,7 +377,8 @@ class EpicConnector(Store):
                                 return {
                                     'success': True,
                                     'url': word,
-                                    'message': 'Authenticating via browser - code will be captured automatically'
+                                    'message': f'Authenticating Epic slot {target_slot} via browser - code will be captured automatically',
+                                    'slot': target_slot,
                                 }
 
             # If we didn't find a URL, return error with full output for debugging
@@ -188,12 +419,16 @@ class EpicConnector(Store):
         except Exception as e:
             logger.error(f"[EPIC] Error in background auth monitor: {e}", exc_info=True)
 
-    async def complete_auth(self, auth_code: str) -> Dict[str, Any]:
+    async def complete_auth(self, auth_code: str, slot: Optional[int] = None) -> Dict[str, Any]:
         """Complete Epic OAuth flow with authorization code"""
         if not self.legendary_bin:
             return {'success': False, 'error': 'legendary not found'}
 
         try:
+            target_slot = self._normalize_slot(slot if slot is not None else self.pending_auth_slot)
+            if target_slot != self.active_slot:
+                await self.set_active_account(target_slot)
+
             # Run legendary auth with the code
             proc = await asyncio.create_subprocess_exec(
                 self.legendary_bin, 'auth', '--code', auth_code,
@@ -204,8 +439,20 @@ class EpicConnector(Store):
             stdout, stderr = await proc.communicate()
 
             if proc.returncode == 0:
-                logger.info("Epic authentication successful")
-                return {'success': True, 'message': 'Successfully authenticated with Epic Games'}
+                if not self._persist_active_auth_to_slot(target_slot):
+                    return {'success': False, 'error': f'Authentication succeeded but could not save Epic slot {target_slot}'}
+
+                self.pending_auth_slot = None
+                self._save_active_slot(target_slot)
+                self._invalidate_caches()
+
+                logger.info(f"[EPIC] Authentication successful for slot {target_slot}")
+                return {
+                    'success': True,
+                    'message': f'Successfully authenticated with Epic Games (slot {target_slot})',
+                    'slot': target_slot,
+                    'account_status': self.get_account_slots_status(),
+                }
             else:
                 error_msg = stderr.decode() or stdout.decode()
                 logger.error(f"Epic auth failed: {error_msg}")
@@ -214,30 +461,50 @@ class EpicConnector(Store):
         except Exception as e:
             logger.error(f"Error completing Epic auth: {e}")
             return {'success': False, 'error': str(e)}
+        finally:
+            self.pending_auth_slot = None
 
-    async def logout(self) -> Dict[str, Any]:
+    async def logout(self, slot: Optional[int] = None) -> Dict[str, Any]:
         """Logout from Epic Games"""
-        if not self.legendary_bin:
-            return {'success': False, 'error': 'legendary not found'}
-
         try:
+            target_slot = self._normalize_slot(slot)
+            target_path = self._slot_user_json_path(target_slot)
+            removed_slot_file = False
+
+            # If logging out the active slot and legendary is available, delete active auth through CLI.
+            if target_slot == self.active_slot and self.legendary_bin:
+                self._ensure_active_slot_applied()
+                proc = await asyncio.create_subprocess_exec(
+                    self.legendary_bin, 'auth', '--delete',
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE
+                )
+                await proc.communicate()
+
+            if os.path.exists(target_path):
+                os.remove(target_path)
+                removed_slot_file = True
+
+            if target_slot == self.active_slot and os.path.exists(LEGENDARY_USER_JSON):
+                os.remove(LEGENDARY_USER_JSON)
+
+            if self.pending_auth_slot == target_slot:
+                self.pending_auth_slot = None
+
+            self._invalidate_caches()
+
             from ..auth.browser import CDPOAuthMonitor
-            
-            # Run legendary auth --delete to remove stored credentials
-            proc = await asyncio.create_subprocess_exec(
-                self.legendary_bin, 'auth', '--delete',
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
-            )
-            await proc.communicate()
-
-            logger.info("Logged out from Epic Games")
-
-            # Clear browser cookies for Epic
             monitor = CDPOAuthMonitor()
             await monitor.clear_cookies_for_domain('epicgames.com')
 
-            return {'success': True, 'message': 'Logged out from Epic Games'}
+            logger.info(f"[EPIC] Logged out slot {target_slot}")
+            return {
+                'success': True,
+                'message': f'Logged out from Epic Games slot {target_slot}',
+                'slot': target_slot,
+                'removed_slot_auth': removed_slot_file,
+                'account_status': self.get_account_slots_status(),
+            }
 
         except Exception as e:
             logger.error(f"Error logging out from Epic: {e}")
@@ -295,6 +562,7 @@ class EpicConnector(Store):
             return []
 
         try:
+            self._ensure_active_slot_applied()
             proc = await asyncio.create_subprocess_exec(
                 self.legendary_bin, 'list', '--json',
                 stdout=asyncio.subprocess.PIPE,
@@ -351,6 +619,7 @@ class EpicConnector(Store):
         # Cache miss - run legendary command
         logger.info("Cache miss - running legendary list-installed")
         try:
+            self._ensure_active_slot_applied()
             # We strictly want the full JSON metadata
             proc = await asyncio.create_subprocess_exec(
                 self.legendary_bin, 'list-installed', '--json',
@@ -405,6 +674,7 @@ class EpicConnector(Store):
 
         # Cache miss - run legendary info
         try:
+            self._ensure_active_slot_applied()
             proc = await asyncio.create_subprocess_exec(
                 self.legendary_bin, 'info', game_id, '--json',
                 stdout=asyncio.subprocess.PIPE,
@@ -526,6 +796,7 @@ class EpicConnector(Store):
             }
 
         try:
+            self._ensure_active_slot_applied()
             # legendary install GAME_ID --base-path ~/Games/Epic
             base_path = os.path.expanduser("~/Games/Epic")
             os.makedirs(base_path, exist_ok=True)

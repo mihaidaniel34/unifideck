@@ -2248,6 +2248,80 @@ class Plugin:
                 await self.sync_progress.increment_artwork(game.title)
                 return {'success': False, 'error': str(e), 'game': game}
 
+    def _save_epic_game_slot_map(self, slot_map: Dict[str, int]):
+        """Persist Epic game->account slot mapping for launcher-time account selection."""
+        try:
+            map_path = os.path.expanduser("~/.local/share/unifideck/epic_game_slots.json")
+            map_dir = os.path.dirname(map_path)
+            os.makedirs(map_dir, exist_ok=True)
+
+            payload = {
+                'updated_at': int(time.time()),
+                'slots': slot_map,
+            }
+            with open(map_path, 'w') as f:
+                json.dump(payload, f, indent=2)
+        except Exception as e:
+            logger.warning(f"[EpicMulti] Failed to save Epic game slot map: {e}")
+
+    async def _fetch_epic_multi_account_data(self) -> Dict[str, Any]:
+        """Fetch Epic libraries/installed data across primary+secondary accounts."""
+        account_status = self.epic.get_account_slots_status()
+        connected_slots = {
+            slot.get('slot')
+            for slot in account_status.get('slots', [])
+            if slot.get('connected') and slot.get('slot') in (1, 2)
+        }
+
+        if not connected_slots:
+            self._save_epic_game_slot_map({})
+            return {
+                'games': [],
+                'installed': {},
+                'slot_map': {},
+                'primary_count': 0,
+                'secondary_count': 0,
+            }
+
+        original_slot = self.epic.active_slot
+        games_by_id: Dict[str, Game] = {}
+        installed_by_id: Dict[str, Dict[str, Any]] = {}
+        game_slot_map: Dict[str, int] = {}
+        slot_counts: Dict[int, int] = {1: 0, 2: 0}
+
+        try:
+            for slot in (1, 2):
+                if slot not in connected_slots:
+                    continue
+
+                await self.epic.set_active_account(slot)
+
+                slot_games = await self.epic.get_library() or []
+                slot_counts[slot] = len(slot_games)
+
+                for game in slot_games:
+                    if game.id not in games_by_id:
+                        games_by_id[game.id] = game
+                        game_slot_map[game.id] = slot
+
+                slot_installed = await self.epic.get_installed() or {}
+                for game_id, metadata in slot_installed.items():
+                    if game_id not in installed_by_id:
+                        installed_by_id[game_id] = metadata
+
+        finally:
+            if self.epic.active_slot != original_slot:
+                await self.epic.set_active_account(original_slot)
+
+        self._save_epic_game_slot_map(game_slot_map)
+        return {
+            'games': list(games_by_id.values()),
+            'installed': installed_by_id,
+            'slot_map': game_slot_map,
+            'primary_count': slot_counts[1],
+            'secondary_count': slot_counts[2],
+        }
+
     async def sync_libraries(self, fetch_artwork: bool = True) -> Dict[str, Any]:
         """Sync all game libraries to shortcuts.vdf and optionally fetch artwork - with global lock protection"""
 
@@ -2281,7 +2355,8 @@ class Plugin:
                 }
 
                 # Get games from all stores
-                epic_games = await self.epic.get_library()
+                epic_account_data = await self._fetch_epic_multi_account_data()
+                epic_games = epic_account_data.get('games', [])
                 gog_games = await self.gog.get_library()
                 amazon_games = await self.amazon.get_library()
 
@@ -2330,7 +2405,12 @@ class Plugin:
                 self.sync_progress.synced_games = 0
 
                 # Log library composition for debugging game count discrepancies
-                logger.info(f"Sync: Library composition - Epic: {len(epic_games)}, GOG: {len(gog_games)}, Amazon: {len(amazon_games)}, Total: {len(all_games)}")
+                logger.info(
+                    f"Sync: Library composition - Epic: {len(epic_games)} "
+                    f"(Primary: {epic_account_data.get('primary_count', 0)}, "
+                    f"Secondary: {epic_account_data.get('secondary_count', 0)}), "
+                    f"GOG: {len(gog_games)}, Amazon: {len(amazon_games)}, Total: {len(all_games)}"
+                )
                 logger.debug(f"  Total Unifideck games in all libraries: {len(all_games)} (these are from store APIs)")
                 logger.debug(f"  Note: Displayed game count may differ if some games fail shortcut registration or have invalid launch options")
 
@@ -2351,7 +2431,7 @@ class Plugin:
                 }
 
                 # Get installed games
-                epic_installed = await self.epic.get_installed()
+                epic_installed = epic_account_data.get('installed', {})
                 gog_installed = await self.gog.get_installed()
                 amazon_installed = await self.amazon.get_installed()
 
@@ -2901,7 +2981,8 @@ class Plugin:
                 }
 
                 # Get games from all stores
-                epic_games = await self.epic.get_library()
+                epic_account_data = await self._fetch_epic_multi_account_data()
+                epic_games = epic_account_data.get('games', [])
                 gog_games = await self.gog.get_library()
                 amazon_games = await self.amazon.get_library()
 
@@ -2942,7 +3023,7 @@ class Plugin:
                 }
 
                 # Get installed games
-                epic_installed = await self.epic.get_installed()
+                epic_installed = epic_account_data.get('installed', {})
                 gog_installed = await self.gog.get_installed()
                 amazon_installed = await self.amazon.get_installed()
 
@@ -5092,6 +5173,7 @@ class Plugin:
         Re-initializes store connectors to pick up the cleared state.
         """
         result = self.account_manager.clear_all_auth_tokens()
+        self.epic.clear_all_account_tokens()
 
         # Re-init store connectors so they reflect the cleared state
         self.gog = GOGAPIClient(plugin_dir=DECKY_PLUGIN_DIR, plugin_instance=self)
@@ -5144,17 +5226,25 @@ class Plugin:
         """Check connectivity status of all stores"""
         logger.info("[STATUS] Checking store connectivity status")
         try:
+            epic_accounts = self.epic.get_account_slots_status()
             legendary_installed = self.epic.legendary_bin is not None
             logger.info(f"[STATUS] Legendary installed: {legendary_installed}, path: {self.epic.legendary_bin}")
 
-            # Only check Epic if legendary is installed
+            epic_slot_status = {1: 'not_connected', 2: 'not_connected'}
+            for slot in epic_accounts.get('slots', []):
+                slot_id = slot.get('slot')
+                status = slot.get('status', 'not_connected')
+                if slot_id in (1, 2):
+                    epic_slot_status[slot_id] = status
+
+            # Report both Epic slots as separate platform statuses
             if legendary_installed:
-                logger.info("[STATUS] Checking Epic Games availability")
-                epic_available = await self.epic.is_available()
-                epic_status = 'connected' if epic_available else 'not_connected'
-                logger.info(f"[STATUS] Epic Games: {epic_status}")
+                epic_status = epic_slot_status[1]
+                epic_secondary_status = epic_slot_status[2]
+                logger.info(f"[STATUS] Epic Games: {epic_status}, Epic Secondary: {epic_secondary_status}")
             else:
                 epic_status = 'legendary_not_installed'
+                epic_secondary_status = 'legendary_not_installed'
                 logger.warning("[STATUS] Epic Games: Legendary CLI not installed")
 
             logger.info("[STATUS] Checking GOG availability")
@@ -5178,8 +5268,11 @@ class Plugin:
             result = {
                 'success': True,
                 'epic': epic_status,
+                'epic_secondary': epic_secondary_status,
                 'gog': gog_status,
                 'amazon': amazon_status,
+                'epic_active_slot': epic_accounts.get('active_slot', 1),
+                'epic_slots': epic_accounts.get('slots', []),
                 'legendary_installed': legendary_installed,
                 'nile_installed': nile_installed
             }
@@ -5192,6 +5285,7 @@ class Plugin:
                 'success': False,
                 'error': str(e),
                 'epic': 'error',
+                'epic_secondary': 'error',
                 'gog': 'error',
                 'amazon': 'error'
             }
@@ -5258,13 +5352,21 @@ class Plugin:
             logger.error(f"inject_game_to_appinfo failed for {shortcut_app_id}: {e}")
             return {"success": False, "error": str(e)}
 
-    async def start_epic_auth(self) -> Dict[str, Any]:
-        """Start Epic Games OAuth authentication"""
-        return await self.epic.start_auth()
+    async def get_epic_account_status(self) -> Dict[str, Any]:
+        """Get Epic account slot status and active slot."""
+        return self.epic.get_account_slots_status()
 
-    async def complete_epic_auth(self, auth_code: str) -> Dict[str, Any]:
+    async def set_active_epic_account(self, slot: int) -> Dict[str, Any]:
+        """Set active Epic account slot (1 or 2)."""
+        return await self.epic.set_active_account(slot)
+
+    async def start_epic_auth(self, slot: int = 1) -> Dict[str, Any]:
+        """Start Epic Games OAuth authentication"""
+        return await self.epic.start_auth(slot)
+
+    async def complete_epic_auth(self, auth_code: str, slot: int = 1) -> Dict[str, Any]:
         """Complete Epic Games OAuth with authorization code"""
-        return await self.epic.complete_auth(auth_code)
+        return await self.epic.complete_auth(auth_code, slot)
 
     async def start_gog_auth(self) -> Dict[str, Any]:
         """Start GOG OAuth authentication"""
@@ -5310,9 +5412,9 @@ class Plugin:
                 'error': str(e)
             }
 
-    async def logout_epic(self) -> Dict[str, Any]:
+    async def logout_epic(self, slot: int = 1) -> Dict[str, Any]:
         """Logout from Epic Games"""
-        return await self.epic.logout()
+        return await self.epic.logout(slot)
 
     async def logout_gog(self) -> Dict[str, Any]:
         """Logout from GOG"""
@@ -5782,10 +5884,11 @@ class Plugin:
                 # GOG - ~/.config/unifideck/gog_token.json
                 # Amazon - ~/.config/nile/user.json
                 try:
-                    epic_auth = os.path.expanduser("~/.config/legendary/user.json")
-                    if os.path.exists(epic_auth):
-                        os.remove(epic_auth)
-                        logger.info("[Cleanup] Deleted Epic auth token")
+                    epic_cleanup = self.epic.clear_all_account_tokens()
+                    if epic_cleanup.get('deleted_slots'):
+                        logger.info(f"[Cleanup] Deleted Epic auth slots: {epic_cleanup['deleted_slots']}")
+                    if epic_cleanup.get('errors'):
+                        logger.warning(f"[Cleanup] Epic auth cleanup errors: {epic_cleanup['errors']}")
                     
                     gog_auth = os.path.expanduser("~/.config/unifideck/gog_token.json")
                     if os.path.exists(gog_auth):

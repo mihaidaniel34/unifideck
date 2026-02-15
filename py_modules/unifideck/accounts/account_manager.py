@@ -31,6 +31,8 @@ SETTINGS_PATH = os.path.expanduser("~/.local/share/unifideck/settings.json")
 # Auth token file locations (shared across all Steam accounts)
 AUTH_TOKEN_PATHS = {
     'epic': os.path.expanduser("~/.config/legendary/user.json"),
+    'epic_slot1': os.path.expanduser("~/.config/unifideck/epic_accounts/slot1_user.json"),
+    'epic_slot2': os.path.expanduser("~/.config/unifideck/epic_accounts/slot2_user.json"),
     'gog': os.path.expanduser("~/.config/unifideck/gog_token.json"),
     'gogdl': os.path.expanduser("~/.config/unifideck/gogdl/auth.json"),
     'amazon': os.path.expanduser("~/.config/nile/user.json"),

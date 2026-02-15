@@ -6,27 +6,41 @@ import StoreAuthButton from "./StoreAuthButton";
 
 loadTranslations();
 
-interface StoreConnectionsProps {
-  storeStatus: Record<Store, string>;
-  onLogout: (store: Store) => void;
-  onStartAuth: (store: Store) => void;
-}
+type StoreConnection = Store | "epic_secondary";
 
-const STORES: {
-  key: Store;
+type StoreConnectionsProps = {
+  storeStatus: Record<StoreConnection, string>;
+  onLogout: (store: StoreConnection) => void;
+  onStartAuth: (store: StoreConnection) => void;
+};
+
+type StoreConfig = {
+  key: StoreConnection;
+  iconStore: Store;
   label: string;
   notInstalledStatus?: string;
   notInstalledMessage?: string;
-}[] = [
+};
+
+const STORES: StoreConfig[] = [
   {
     key: "epic",
+    iconStore: "epic",
     label: "storeConnections.epicGames",
     notInstalledStatus: "legendary_not_installed",
     notInstalledMessage: "storeConnections.legendaryNotInstalled",
   },
-  { key: "gog", label: "storeConnections.gog" },
+  {
+    key: "epic_secondary",
+    iconStore: "epic",
+    label: "Epic Secondary",
+    notInstalledStatus: "legendary_not_installed",
+    notInstalledMessage: "storeConnections.legendaryNotInstalled",
+  },
+  { key: "gog", iconStore: "gog", label: "storeConnections.gog" },
   {
     key: "amazon",
+    iconStore: "amazon",
     label: "storeConnections.amazonGames",
     notInstalledStatus: "nile_not_installed",
     notInstalledMessage: "storeConnections.nileNotInstalled",
@@ -42,17 +56,19 @@ const StoreConnections = ({
     <PanelSection title={t("storeConnections.title")}>
       <div style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
         {STORES.map(
-          ({ key, label, notInstalledStatus, notInstalledMessage }) => {
+          ({ key, iconStore, label, notInstalledStatus, notInstalledMessage }) => {
             const status = storeStatus[key];
             const isConnected = status === "connected";
             const isCheckingOrError =
               status === "checking" ||
               status === "error" ||
               status === notInstalledStatus;
+            const labelText = label.startsWith("storeConnections.")
+              ? t(label)
+              : label;
 
             return (
               <div key={key}>
-                {/* Status indicators */}
                 <div
                   style={{
                     display: "flex",
@@ -70,11 +86,11 @@ const StoreConnections = ({
                     }}
                   >
                     <StoreIcon
-                      store={key}
+                      store={iconStore}
                       size="18px"
                       color={isConnected ? "#4ade80" : "#fff"}
                     />
-                    <span style={{ fontSize: "14px" }}>{t(label)}</span>
+                    <span style={{ fontSize: "14px" }}>{labelText}</span>
                   </div>
 
                   {!isCheckingOrError && (
@@ -87,7 +103,6 @@ const StoreConnections = ({
                   )}
                 </div>
 
-                {/* Error/warning messages */}
                 {status === notInstalledStatus && notInstalledMessage && (
                   <PanelSectionRow>
                     <Field description={t(notInstalledMessage)} />

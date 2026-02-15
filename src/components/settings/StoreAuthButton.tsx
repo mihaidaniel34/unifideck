@@ -4,12 +4,14 @@ import { Store } from "../../types/store";
 import { FiLogOut } from "react-icons/fi";
 import { t } from "../../i18n";
 
-interface StoreAuthButtonProps {
-  store: Store;
+type StoreConnection = Store | "epic_secondary";
+
+type StoreAuthButtonProps = {
+  store: StoreConnection;
   status: string;
-  onLogout: (store: Store) => void;
-  onStartAuth: (store: Store) => void;
-}
+  onLogout: (store: StoreConnection) => void;
+  onStartAuth: (store: StoreConnection) => void;
+};
 
 const StoreAuthButton: React.FC<StoreAuthButtonProps> = ({
   store,

@@ -120,6 +120,7 @@ const CACHE_TTL = 5000; // 5 seconds - reduced from 30s for faster button state 
 // Persisted toggle between "simple" (top-right download button) and "detailed" (metadata panel)
 type GameDetailsViewMode = "simple" | "detailed";
 const GAME_DETAILS_VIEW_MODE_KEY = "unifideck-game-details-view-mode";
+type StoreConnection = Store | "epic_secondary";
 
 const getStoredViewMode = (): GameDetailsViewMode => {
   try {
@@ -944,8 +945,9 @@ const Content: FC = () => {
     return () => clearTimeout(timer);
   }, []);
 
-  const [storeStatus, setStoreStatus] = useState<Record<Store, string>>({
+  const [storeStatus, setStoreStatus] = useState<Record<StoreConnection, string>>({
     epic: "checking",
+    epic_secondary: "checking",
     gog: "checking",
     amazon: "checking",
   });
@@ -1133,6 +1135,7 @@ const Content: FC = () => {
         {
           success: boolean;
           epic: string;
+          epic_secondary: string;
           gog: string;
           amazon: string;
           error?: string;
@@ -1149,6 +1152,7 @@ const Content: FC = () => {
       if (result.success) {
         setStoreStatus({
           epic: result.epic,
+          epic_secondary: result.epic_secondary ?? "not_connected",
           gog: result.gog,
           amazon: result.amazon,
         });
@@ -1169,6 +1173,7 @@ const Content: FC = () => {
         console.error("[Unifideck] Status check failed:", result.error);
         setStoreStatus({
           epic: "error",
+          epic_secondary: "error",
           gog: "error",
           amazon: "error",
         });
@@ -1177,6 +1182,7 @@ const Content: FC = () => {
       console.error("[Unifideck] Error checking store status:", error);
       setStoreStatus({
         epic: "error",
+        epic_secondary: "error",
         gog: "error",
         amazon: "error",
       });
@@ -1386,7 +1392,9 @@ const Content: FC = () => {
   /**
    * Poll store status to detect when authentication completes
    */
-  const pollForAuthCompletion = async (store: Store): Promise<boolean> => {
+  const pollForAuthCompletion = async (
+    store: StoreConnection,
+  ): Promise<boolean> => {
     const maxAttempts = 60; // 5 minutes (60 * 5s)
     let attempts = 0;
 
@@ -1398,6 +1406,7 @@ const Content: FC = () => {
           {
             success: boolean;
             epic: string;
+            epic_secondary: string;
             gog: string;
             amazon: string;
           }
@@ -1407,6 +1416,8 @@ const Content: FC = () => {
           let status: string;
           if (store === "epic") {
             status = result.epic;
+          } else if (store === "epic_secondary") {
+            status = result.epic_secondary;
           } else if (store === "gog") {
             status = result.gog;
           } else {
@@ -1452,28 +1463,44 @@ const Content: FC = () => {
     });
   };
 
-  const startAuth = async (store: Store) => {
+  const startAuth = async (store: StoreConnection) => {
     const storeName =
       store === "epic"
         ? t("storeConnections.epicGames")
+        : store === "epic_secondary"
+        ? "Epic Secondary"
         : store === "amazon"
         ? t("storeConnections.amazonGames")
         : t("storeConnections.gog");
 
     try {
-      let methodName: string;
+      let result: {
+        success: boolean;
+        url?: string;
+        message?: string;
+        error?: string;
+      };
       if (store === "epic") {
-        methodName = "start_epic_auth";
+        result = await call<
+          [number],
+          { success: boolean; url?: string; message?: string; error?: string }
+        >("start_epic_auth", 1);
+      } else if (store === "epic_secondary") {
+        result = await call<
+          [number],
+          { success: boolean; url?: string; message?: string; error?: string }
+        >("start_epic_auth", 2);
       } else if (store === "gog") {
-        methodName = "start_gog_auth_auto";
+        result = await call<
+          [],
+          { success: boolean; url?: string; message?: string; error?: string }
+        >("start_gog_auth_auto");
       } else {
-        methodName = "start_amazon_auth";
+        result = await call<
+          [],
+          { success: boolean; url?: string; message?: string; error?: string }
+        >("start_amazon_auth");
       }
-
-      const result = await call<
-        [],
-        { success: boolean; url?: string; message?: string; error?: string }
-      >(methodName);
 
       if (result.success && result.url) {
         const authUrl = result.url;
@@ -1544,19 +1571,28 @@ const Content: FC = () => {
     }
   };
 
-  const handleLogout = async (store: Store) => {
+  const handleLogout = async (store: StoreConnection) => {
     try {
-      let methodName: string;
+      let result: { success: boolean; message?: string };
       if (store === "epic") {
-        methodName = "logout_epic";
+        result = await call<[number], { success: boolean; message?: string }>(
+          "logout_epic",
+          1,
+        );
+      } else if (store === "epic_secondary") {
+        result = await call<[number], { success: boolean; message?: string }>(
+          "logout_epic",
+          2,
+        );
       } else if (store === "gog") {
-        methodName = "logout_gog";
+        result = await call<[], { success: boolean; message?: string }>(
+          "logout_gog",
+        );
       } else {
-        methodName = "logout_amazon";
+        result = await call<[], { success: boolean; message?: string }>(
+          "logout_amazon",
+        );
       }
-      const result = await call<[], { success: boolean; message?: string }>(
-        methodName,
-      );
 
       if (result.success) {
         console.log(`[Unifideck] Logged out from ${store}`);

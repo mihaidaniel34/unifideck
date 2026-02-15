@@ -85,6 +85,7 @@ print(json.dumps(existing))
 
 # Cloud save sync script (Python - uses legendary/gogdl)
 CLOUD_SAVE_SCRIPT="$PLUGIN_DIR/bin/cloud_save_sync.py"
+EPIC_SLOT_MAP_FILE="$HOME/.local/share/unifideck/epic_game_slots.json"
 
 # Sync cloud saves before/after game launch
 # Usage: sync_cloud_saves "epic|gog" "game_id" "download|upload" "prefix_path" ["save_path"]
@@ -108,6 +109,57 @@ sync_cloud_saves() {
     else
         log "[CloudSave] Sync failed (non-critical, continuing)"
         return 1
+    fi
+}
+
+resolve_epic_slot_for_game() {
+    local game_id="$1"
+    local slot1_auth="$HOME/.config/unifideck/epic_accounts/slot1_user.json"
+    local slot2_auth="$HOME/.config/unifideck/epic_accounts/slot2_user.json"
+    local fallback_slot="1"
+
+    # If only secondary is authenticated, make it the fallback.
+    if [ ! -f "$slot1_auth" ] && [ -f "$slot2_auth" ]; then
+        fallback_slot="2"
+    fi
+
+    if [ ! -f "$EPIC_SLOT_MAP_FILE" ]; then
+        echo "$fallback_slot"
+        return 0
+    fi
+
+    local slot
+    slot=$(python3 -c "
+import json
+try:
+    data = json.load(open('$EPIC_SLOT_MAP_FILE'))
+    slots = data.get('slots', {})
+    value = slots.get('$game_id')
+    if value in (1, 2, '1', '2'):
+        print(int(value))
+except Exception:
+    pass
+" 2>/dev/null || true)
+
+    if [ "$slot" = "2" ]; then
+        echo "2"
+    else
+        echo "$fallback_slot"
+    fi
+}
+
+activate_epic_slot_auth() {
+    local slot="$1"
+    local slot_auth="$HOME/.config/unifideck/epic_accounts/slot${slot}_user.json"
+    local active_auth="$HOME/.config/legendary/user.json"
+
+    mkdir -p "$HOME/.config/legendary"
+
+    if [ -f "$slot_auth" ]; then
+        cp "$slot_auth" "$active_auth"
+        log "[Epic] Activated Epic slot $slot auth"
+    else
+        log "[Epic] WARNING: Epic slot $slot auth not found at $slot_auth"
     fi
 }
 
@@ -851,6 +903,11 @@ if [[ "$EXE_PATH" == *.exe ]] || [[ "$EXE_PATH" == *.EXE ]] || \
 
         # Python path is already set at startup with version verification (PYTHON_BIN)
         log "Using Python (verified 3.10+): $PYTHON_BIN"
+
+        # Select Epic account by game ownership (primary/secondary mapping)
+        EPIC_SLOT=$(resolve_epic_slot_for_game "$GAME_ID")
+        log "[Epic] Using mapped Epic slot $EPIC_SLOT for $GAME_ID"
+        activate_epic_slot_auth "$EPIC_SLOT"
 
         # Choose Legendary Config Path (Critical for Epic Auth)
         # Check standard legendary config location first
